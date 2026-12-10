@@ -22,6 +22,7 @@ const usage =
     \\                        containers); <bin> is a remote-arch binary, or "self"
     \\      --remote-cmd <s>  remote command (default "smodem serve")
     \\      --encoding <e>    raw|esc|b64|b32 (default: auto-probe)
+    \\      --mtu <bytes>     maximum encoded TCP DATA frame size (29..65535, default 1500)
     \\      --key <secret>    derive a per-session handshake marker (not a secret channel)
     \\      --marker <str>    set the handshake marker literally
     \\      --sentinel <b>    sentinel byte, e.g. 0x25 or '%'
@@ -77,6 +78,9 @@ fn readFileAll(alloc: std.mem.Allocator, path: []const u8) ![]u8 {
 /// push 模式下 "serve" 后要附加的握手参数后缀（与 appendResolved 同条件）。
 fn buildServeSuffix(arena: std.mem.Allocator, cfg: rt.Config, encoding_forced: bool) ![]const u8 {
     var s: std.ArrayList(u8) = .empty;
+    if (cfg.tunnel.mtu != smodem.tunnel.default_mtu) {
+        try s.appendSlice(arena, try std.fmt.allocPrint(arena, " --mtu {d}", .{cfg.tunnel.mtu}));
+    }
     if (!std.mem.eql(u8, cfg.tunnel.token, derive.default_token)) {
         try s.appendSlice(arena, " --marker ");
         try s.appendSlice(arena, cfg.tunnel.token);
@@ -144,6 +148,11 @@ fn runMain(init: std.process.Init) !u8 {
             i += 1;
             if (i >= args.len) return usageErr();
             cfg.listen_port = std.fmt.parseInt(u16, args[i], 10) catch return usageErr();
+        } else if (std.mem.eql(u8, a, "--mtu")) {
+            i += 1;
+            if (i >= args.len) return usageErr();
+            cfg.tunnel.mtu = std.fmt.parseInt(u16, args[i], 10) catch return usageErr();
+            if (cfg.tunnel.mtu < smodem.tunnel.min_mtu) return usageErr();
         } else if (std.mem.eql(u8, a, "--remote-cmd")) {
             i += 1;
             if (i >= args.len) return usageErr();
@@ -270,6 +279,10 @@ fn runMain(init: std.process.Init) !u8 {
 /// 把解析后的握手参数（非默认者）附加到远端命令，让两端一致。
 /// 注意：只传解析结果，绝不传 --key（secret 不出本地机器，协议 §13.1）。
 fn appendResolved(alloc: std.mem.Allocator, argv: *std.ArrayList([:0]const u8), cfg: rt.Config, encoding_forced: bool) !void {
+    if (cfg.tunnel.mtu != smodem.tunnel.default_mtu) {
+        try argv.append(alloc, "--mtu");
+        try argv.append(alloc, try std.fmt.allocPrintSentinel(alloc, "{d}", .{cfg.tunnel.mtu}, 0));
+    }
     if (!std.mem.eql(u8, cfg.tunnel.token, derive.default_token)) {
         try argv.append(alloc, "--marker");
         try argv.append(alloc, try alloc.dupeZ(u8, cfg.tunnel.token));

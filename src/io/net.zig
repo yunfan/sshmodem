@@ -13,10 +13,18 @@ fn cerrno() posix.E {
     return @enumFromInt(c._errno().*);
 }
 
-const O_NONBLOCK: c_int = 0o4000; // Linux
 pub fn setNonBlock(fd: fd_t) void {
-    const flags = c.fcntl(fd, @as(c_int, 3), @as(c_int, 0)); // F_GETFL
-    _ = c.fcntl(fd, @as(c_int, 4), flags | O_NONBLOCK); // F_SETFL
+    const flags = c.fcntl(fd, posix.F.GETFL, @as(c_int, 0));
+    const nonblock: c_int = @bitCast(@as(posix.O, .{ .NONBLOCK = true }));
+    if (flags >= 0) _ = c.fcntl(fd, posix.F.SETFL, flags | nonblock);
+}
+
+/// 已写入内核管道的帧无法重新调度。Linux 向上按页取整；其他载体保持系统默认。
+pub fn limitWirePipe(fd: fd_t, mtu: u16) void {
+    if (@import("builtin").os.tag != .linux) return;
+    const f = std.os.linux.F;
+    const capacity = c.fcntl(fd, f.GETPIPE_SZ, @as(c_int, 0));
+    if (capacity > mtu) _ = c.fcntl(fd, f.SETPIPE_SZ, @as(c_int, mtu));
 }
 
 /// 建一个非阻塞 TCP socket（IPv4）。
@@ -47,7 +55,13 @@ pub fn accept(listen_fd: fd_t) ?fd_t {
     const s = c.accept(listen_fd, null, null);
     if (s < 0) return null;
     setNonBlock(s);
+    setNoDelay(s);
     return s;
+}
+
+fn setNoDelay(fd: fd_t) void {
+    const one: c_int = 1;
+    _ = c.setsockopt(fd, posix.IPPROTO.TCP, posix.TCP.NODELAY, @ptrCast(&one), @sizeOf(c_int));
 }
 
 pub const ConnectStart = union(enum) {
@@ -60,6 +74,7 @@ pub const ConnectStart = union(enum) {
 /// 发起非阻塞 connect 到 IPv4。
 pub fn connectTcp4(ip4: [4]u8, port: u16) IoError!ConnectStart {
     const s = try tcpSocket();
+    setNoDelay(s);
     var addr = std.mem.zeroes(posix.sockaddr.in);
     addr.family = posix.AF.INET;
     addr.port = std.mem.nativeToBig(u16, port);

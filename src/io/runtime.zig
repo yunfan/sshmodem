@@ -103,6 +103,23 @@ const Conn = struct {
         self.t2s.deinit(alloc);
         self.s2t.deinit(alloc);
     }
+
+    fn closeSocksClient(self: *Conn) void {
+        defer net.close(self.fd);
+        // 成功应答之后就是应用数据流，只能用关闭通知客户端。
+        if (self.phase != .awaiting and self.phase != .closing) return;
+        const pending = self.t2s.items;
+        if (pending.len > 0) {
+            const sent = std.c.send(self.fd, pending.ptr, pending.len, posix.MSG.DONTWAIT);
+            if (sent != @as(isize, @intCast(pending.len))) return;
+        }
+        // awaiting 时上面可能还有问候应答；closing 时原来的失败应答已经发过。
+        if (self.phase == .awaiting) {
+            var reply: [10]u8 = undefined;
+            const len = socks5.buildError(&reply, .general);
+            _ = std.c.send(self.fd, &reply, len, posix.MSG.DONTWAIT);
+        }
+    }
 };
 
 const Runtime = struct {
@@ -146,17 +163,12 @@ const Runtime = struct {
         self.alloc.destroy(conn);
     }
 
-    // 把 tunnel 要发的字节抽到 wire_obuf。
-    fn pumpTunnelOut(self: *Runtime) !void {
-        while (true) {
-            const n = self.tunnel.send(&self.io_buf);
-            if (n == 0) break;
+    fn flushWire(self: *Runtime) !void {
+        if (self.wire_obuf.items.len == 0) {
+            const n = self.tunnel.send(self.io_buf[0..self.cfg.tunnel.mtu]);
+            if (n == 0) return;
             try self.wire_obuf.appendSlice(self.alloc, self.io_buf[0..n]);
         }
-    }
-
-    fn flushWire(self: *Runtime) void {
-        if (self.wire_obuf.items.len == 0) return;
         switch (net.writeFd(self.wire_out, self.wire_obuf.items)) {
             .n => |w| {
                 if (w > 0) {
@@ -204,6 +216,7 @@ fn handleTunnelEvents(rt: *Runtime) !void {
     while (rt.tunnel.nextEvent()) |ev| switch (ev) {
         .ready => {
             rt.ever_ready = true;
+            net.limitWirePipe(rt.wire_out, rt.cfg.tunnel.mtu);
             rt.log("ready (send={s} recv={s})", .{ @tagName(rt.tunnel.txEncoding()), @tagName(rt.tunnel.rxEncoding()) });
         },
         .log => |l| if (rt.cfg.verbose) rt.log("[{s}] {s}", .{ @tagName(l.level), l.msg }),
@@ -218,7 +231,10 @@ fn handleTunnelEvents(rt: *Runtime) !void {
         .datagram_accept => |x| try onDatagramAccept(rt, x.id, x.metadata), // local 侧：远端已绑 UDP
         .datagram_reject => |x| onDatagramReject(rt, x.id, x.code),
         .datagram => |x| try onDatagram(rt, x.id, x.payload),
-        .closed => rt.running = false,
+        .closed => {
+            rt.running = false;
+            return;
+        },
     };
 }
 
@@ -277,6 +293,12 @@ fn onStreamAccept(rt: *Runtime, id: u32) !void {
     const n = socks5.buildReply(&rep, .success, socks5.null_bind);
     try rt.queueToSock(conn, rep[0..n]);
     conn.phase = .piping;
+    // CONNECT 与首段应用数据可能在同一次 read 中到达。先发送这段，再读 socket。
+    if (conn.hs_len > 0) {
+        try conn.s2t.appendSlice(rt.alloc, conn.hs_buf[0..conn.hs_len]);
+        conn.hs_len = 0;
+        conn.want_read = false;
+    }
 }
 
 fn onStreamReject(rt: *Runtime, id: u32, code: u8) !void {
@@ -417,17 +439,17 @@ fn localReturnDatagram(rt: *Runtime, ua: *UdpAssoc, payload: []const u8) void {
 // local 侧：relay socket 可读 → 收 curl 的 UDP → 剥 SOCKS5 头 → sendDatagram。
 fn localRelayReadable(rt: *Runtime, ua: *UdpAssoc) !void {
     var buf: [70000]u8 = undefined;
-    while (net.recvFrom4(ua.fd, &buf)) |r| {
+    if (net.recvFrom4(ua.fd, &buf)) |r| {
         // 来源校验（协议 §9.4）：只认第一包学到的那个 IP。
         if (!ua.peer_set) {
             ua.peer_set = true;
             ua.peer_ip = r.ip4;
             ua.peer_port = r.port;
         } else if (!std.mem.eql(u8, &r.ip4, &ua.peer_ip)) {
-            continue; // 丢弃陌生来源
+            return; // 丢弃陌生来源
         }
-        if (r.n < 3) continue;
-        if (buf[2] != 0) continue; // FRAG != 0 丢弃（协议 §9.2）
+        if (r.n < 3) return;
+        if (buf[2] != 0) return; // FRAG != 0 丢弃（协议 §9.2）
         // buf[3..n] = ATYP+ADDR+PORT+DATA，正是隧道数据报载荷。
         dgramSend(rt, ua.stream_id, ua.open, &ua.pending, buf[3..r.n]);
     }
@@ -436,11 +458,11 @@ fn localRelayReadable(rt: *Runtime, ua: *UdpAssoc) !void {
 // serve 侧：目标 UDP socket 可读 → recvfrom → 载荷 = 源地址块 + 数据 → 回送。
 fn serveTargetReadable(rt: *Runtime, ua: *UdpAssoc) !void {
     var buf: [70000]u8 = undefined;
-    while (net.recvFrom4(ua.fd, &buf)) |r| {
+    if (net.recvFrom4(ua.fd, &buf)) |r| {
         const src = address.Address{ .host = .{ .ipv4 = r.ip4 }, .port = r.port };
         var payload: [70016]u8 = undefined;
         const alen = src.encode(&payload);
-        if (alen + r.n > payload.len) continue;
+        if (alen + r.n > payload.len) return;
         @memcpy(payload[alen .. alen + r.n], buf[0..r.n]);
         _ = rt.tunnel.sendDatagram(ua.stream_id, payload[0 .. alen + r.n]) catch {};
     }
@@ -500,11 +522,11 @@ fn dgramFlush(rt: *Runtime, stream_id: u32, pending: *std.ArrayList(u8)) void {
 // 转发监听可读：收客户端 UDP → 找/建关联 → 载荷 = 目标地址块 + 数据 → 送隧道。
 fn fwdReadable(rt: *Runtime, fwd: *Forward) !void {
     var buf: [70000]u8 = undefined;
-    while (net.recvFrom4(fwd.fd, &buf)) |r| {
+    if (net.recvFrom4(fwd.fd, &buf)) |r| {
         var fa = findFwdAssoc(rt, fwd, r.ip4, r.port);
         if (fa == null) {
-            if (!rt.tunnel.isReady()) continue; // 隧道未就绪，丢弃
-            const id = rt.tunnel.openDatagram(fwd.addr_block[0..fwd.addr_len]) catch continue;
+            if (!rt.tunnel.isReady()) return; // 隧道未就绪，丢弃
+            const id = rt.tunnel.openDatagram(fwd.addr_block[0..fwd.addr_len]) catch return;
             const na = try rt.alloc.create(FwdAssoc);
             na.* = .{ .stream_id = id, .fwd = fwd, .cli_ip = r.ip4, .cli_port = r.port, .last_ms = nowMs() };
             try rt.fwd_assocs.append(rt.alloc, na);
@@ -513,7 +535,7 @@ fn fwdReadable(rt: *Runtime, fwd: *Forward) !void {
         }
         // 载荷 = 目标地址块 + 客户端数据。
         var payload: [70300]u8 = undefined;
-        if (fwd.addr_len + r.n > payload.len) continue;
+        if (fwd.addr_len + r.n > payload.len) return;
         @memcpy(payload[0..fwd.addr_len], fwd.addr_block[0..fwd.addr_len]);
         @memcpy(payload[fwd.addr_len .. fwd.addr_len + r.n], buf[0..r.n]);
         dgramSend(rt, fa.?.stream_id, fa.?.open, &fa.?.pending, payload[0 .. fwd.addr_len + r.n]);
@@ -670,8 +692,8 @@ fn shiftHs(conn: *Conn, consumed: usize) void {
 
 fn pumpConnRead(rt: *Runtime, conn: *Conn) !void {
     if (conn.phase != .piping or conn.stream_id == 0) return;
-    var buf: [16384]u8 = undefined;
-    switch (net.readFd(conn.fd, &buf)) {
+    const buf = rt.io_buf[0..rt.tunnel.tcpPayloadLimit()];
+    switch (net.readFd(conn.fd, buf)) {
         .n => |r| {
             // 流级失败（流已被对端 RESET 等）只关这一条连接；用 try 会拆掉整条会话。
             const accepted = rt.tunnel.write(conn.stream_id, buf[0..r]) catch {
@@ -727,13 +749,11 @@ fn eventLoop(rt: *Runtime) !void {
     var last_tick: i64 = nowMs();
 
     while (rt.running) {
-        try rt.pumpTunnelOut();
-
         pollfds.clearRetainingCapacity();
         // wire in
         try pollfds.append(rt.alloc, .{ .fd = rt.wire_in, .events = POLLIN, .revents = 0 });
         // wire out
-        if (rt.wire_obuf.items.len > 0)
+        if (rt.wire_obuf.items.len > 0 or rt.tunnel.pendingTx() > 0)
             try pollfds.append(rt.alloc, .{ .fd = rt.wire_out, .events = POLLOUT, .revents = 0 });
         // listen —— 握手/探针未完成前不接受 SOCKS5 连接（开流需 ready）。
         if (rt.listen_fd) |lf| if (rt.tunnel.isReady())
@@ -756,18 +776,23 @@ fn eventLoop(rt: *Runtime) !void {
 
         _ = posix.poll(pollfds.items, 1000) catch 0;
 
-        // 分发 revents
+        // wire 排在监听器前面。传输已断时，排队的新客户端留给下次会话。
+        var wire_hung_up = false;
+        var wire_writable = false;
         for (pollfds.items) |pfd| {
             if (pfd.revents == 0) continue;
             if (pfd.fd == rt.wire_in) {
+                wire_hung_up = (pfd.revents & (posix.POLL.HUP | posix.POLL.ERR)) != 0;
                 switch (net.readFd(rt.wire_in, &rt.io_buf)) {
                     .n => |r| try rt.tunnel.recv(rt.io_buf[0..r]),
                     .again => {},
-                    .eof, .err => rt.running = false,
+                    .eof, .err => return,
                 }
             } else if (pfd.fd == rt.wire_out) {
-                rt.flushWire();
+                if ((pfd.revents & (posix.POLL.ERR | posix.POLL.HUP | posix.POLL.NVAL)) != 0) return;
+                wire_writable = (pfd.revents & POLLOUT) != 0;
             } else if (rt.listen_fd != null and pfd.fd == rt.listen_fd.?) {
+                if (wire_hung_up or !rt.tunnel.isReady()) continue;
                 while (net.accept(rt.listen_fd.?)) |cfd| {
                     const conn = try rt.alloc.create(Conn);
                     conn.* = .{ .fd = cfd, .phase = .greeting };
@@ -820,9 +845,15 @@ fn eventLoop(rt: *Runtime) !void {
         }
 
         try handleTunnelEvents(rt);
+        if (!rt.running) return;
 
         // 背压恢复：尝试把暂存的 s2t 再喂给隧道
         for (rt.conns.items) |conn| retryConnWrite(rt, conn);
+        // 同一轮读就绪的各流都已入队，现在才选择本次可写机会交给哪一流。
+        if (wire_writable) {
+            try rt.flushWire();
+            if (!rt.running) return;
+        }
 
         // 冲刷各 socket、清理死连接
         var i: usize = 0;
@@ -861,7 +892,7 @@ fn eventLoop(rt: *Runtime) !void {
             last_tick = now;
             rt.tunnel.tick(@intCast(now)) catch |e| {
                 rt.log("tunnel closed: {s}", .{@errorName(e)});
-                rt.running = false;
+                return;
             };
             // 静态转发关联 idle 回收（60s 无流量 → 结束隧道数据报通道）。
             var fi: usize = 0;
@@ -994,7 +1025,7 @@ fn runOneSession(alloc: Allocator, cfg: Config, listen_fd: ?net.fd_t, forwards: 
     }
     defer {
         for (rt.conns.items) |conn| {
-            net.close(conn.fd); // 断开旧客户端连接，让浏览器/ curl 重连（会被新会话接住）
+            conn.closeSocksClient();
             conn.deinit(alloc);
             alloc.destroy(conn);
         }

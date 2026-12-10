@@ -224,6 +224,44 @@ test "open rejected maps through" {
     try std.testing.expectEqual(@as(u8, 0x05), cc.rejects.items[0].code);
 }
 
+test "packet MTU bounds encoded TCP DATA and sends a single byte immediately" {
+    try std.testing.expectError(error.InvalidMtu, Tunnel.init(alloc, .{ .mtu = smodem.tunnel.min_mtu - 1 }, .client));
+    const data = [_]u8{0} ** 3001; // ESC 每个载荷字节都必须转义
+    for ([_]Encoding{ .raw, .esc, .b64, .b32 }) |enc| {
+        for ([_]u16{ smodem.tunnel.min_mtu, 1280, 1500 }) |mtu| {
+            const cfg = smodem.tunnel.Config{ .encoding = enc, .mtu = mtu };
+            var client = try Tunnel.init(alloc, cfg, .client);
+            defer client.deinit();
+            var server = try Tunnel.init(alloc, cfg, .server);
+            defer server.deinit();
+            try pump(&client, &server);
+            const id = try client.open("meta");
+            try pump(&client, &server);
+            try server.accept(id, "");
+            try pump(&client, &server);
+            drainAll(&server);
+
+            // 首字节单独写入，后续大块由调用方按 write 返回值推进。
+            var off: usize = 0;
+            while (off < data.len) {
+                const input = if (off == 0) data[0..1] else data[off..];
+                const accepted = try client.write(id, input);
+                try std.testing.expect(accepted > 0);
+                const wire_len = client.pendingTx();
+                try std.testing.expect(wire_len > 0 and wire_len <= mtu);
+                var wire: [1500]u8 = undefined;
+                try std.testing.expectEqual(wire_len, client.send(&wire));
+                try server.recv(wire[0..wire_len]);
+                const ev = server.nextEvent() orelse return error.TestUnexpectedResult;
+                try std.testing.expect(ev == .stream_data);
+                try std.testing.expectEqualSlices(u8, input[0..accepted], ev.stream_data.bytes);
+                try std.testing.expect(server.nextEvent() == null);
+                off += accepted;
+            }
+        }
+    }
+}
+
 test "flow control caps write to window" {
     // 极小窗口：单流窗口 8 字节。
     const cfg = smodem.tunnel.Config{ .stream_window = 8, .session_window = 64 };
@@ -553,6 +591,67 @@ fn openAccepted(client: *Tunnel, server: *Tunnel) !u32 {
     try pump(client, server);
     drainAll(client);
     return id;
+}
+
+fn expectFrame(wire: []const u8, kind: smodem.codec.frame.Type, id: u32, payload: []const u8) !void {
+    const parsed = switch (smodem.codec.frame.parse(wire)) {
+        .ok => |p| p,
+        else => return error.TestUnexpectedResult,
+    };
+    try std.testing.expectEqual(wire.len, parsed.consumed);
+    try std.testing.expectEqual(kind, parsed.header.type);
+    try std.testing.expectEqual(id, parsed.header.stream_id);
+    try std.testing.expectEqualSlices(u8, payload, parsed.payload);
+}
+
+test "round robin sends one whole frame per ready stream and preserves close order" {
+    const cfg = smodem.tunnel.Config{ .encoding = .raw };
+    var client = try Tunnel.init(alloc, cfg, .client);
+    defer client.deinit();
+    var server = try Tunnel.init(alloc, cfg, .server);
+    defer server.deinit();
+    try pump(&client, &server);
+    const a = try openAccepted(&client, &server);
+    const b = try openAccepted(&client, &server);
+    try server.closeWrite(a);
+    try pump(&client, &server);
+
+    for ([_][]const u8{ "a1", "a2", "a3" }) |bytes|
+        try std.testing.expectEqual(bytes.len, try client.write(a, bytes));
+    try client.closeWrite(a); // 两端都已半关闭，还有三帧数据等待出口。
+    var wire: [100]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 3), client.send(wire[0..3]));
+    try std.testing.expectEqual(@as(usize, 2), try client.write(b, "b1"));
+    try std.testing.expectEqual(@as(usize, 2), try client.write(b, "b2"));
+    const new = try client.open("late");
+    // OPEN 到达时 A1 已部分写出，先补完 A1，随后 OPEN 优先。
+    const tail = client.send(wire[3..]);
+    try expectFrame(wire[0 .. 3 + tail], .data, a, "a1");
+    try expectFrame(wire[0..client.send(&wire)], .open, new, "late");
+    try expectFrame(wire[0..client.send(&wire)], .data, b, "b1");
+    try expectFrame(wire[0..client.send(&wire)], .data, a, "a2");
+    try expectFrame(wire[0..client.send(&wire)], .data, b, "b2");
+    try expectFrame(wire[0..client.send(&wire)], .data, a, "a3");
+    try expectFrame(wire[0..client.send(&wire)], .close, a, "");
+    try std.testing.expectEqual(@as(usize, 0), client.pendingTx());
+}
+
+test "round robin teardown frees a partly sent retired flow and a queued live flow" {
+    const cfg = smodem.tunnel.Config{ .encoding = .b64 };
+    var client = try Tunnel.init(alloc, cfg, .client);
+    defer client.deinit();
+    var server = try Tunnel.init(alloc, cfg, .server);
+    defer server.deinit();
+    try pump(&client, &server);
+    const a = try openAccepted(&client, &server);
+    const b = try openAccepted(&client, &server);
+    _ = try client.write(a, "pending");
+    _ = try client.write(b, "live");
+    var first: [1]u8 = undefined;
+    try std.testing.expectEqual(@as(usize, 1), client.send(&first));
+    try client.reset(a, 0);
+    try std.testing.expect(client.pendingTx() > 0);
+    // 此刻传输断开，testing.allocator 在退出时检查两个队列都被释放。
 }
 
 /// 反复"server 塞满流窗口 → client 不消费就 RESET"（= 浏览器中途取消下载）。

@@ -27,6 +27,10 @@ pub const Encoding = encoding.Encoding;
 
 pub const LogLevel = enum { debug, info, warn, err };
 
+pub const default_mtu: u16 = 1500;
+// ESC 最坏每字节转义，再加两个哨兵和一个冲刷字节；至少能承载一个应用字节。
+pub const min_mtu = 3 + 2 * frame.frameLen(1);
+
 pub const Config = struct {
     /// 自动降档探针（协议 §4.2）。开启后：握手走 B64，握手完成对每个方向
     /// 逐级探测 RAW→ESC→B64，各自选出最省的能过的编码；`encoding` 字段被忽略。
@@ -36,7 +40,8 @@ pub const Config = struct {
     encoding: Encoding = .b64,
     sentinel: u8 = derive.default_sentinel,
     token: []const u8 = derive.default_token,
-    stream_window: u32 = 128 * 1024,
+    mtu: u16 = default_mtu, // TCP DATA 帧编码后的字节上限
+    stream_window: u32 = 32 * 1024,
     session_window: u32 = 2 * 1024 * 1024,
     max_streams: u16 = 256,
     caps: u32 = 0,
@@ -65,6 +70,7 @@ pub const Event = union(enum) {
 };
 
 pub const Error = error{
+    InvalidMtu,
     NotReady,
     NoSuchStream,
     BadStreamState,
@@ -96,6 +102,12 @@ const Stream = struct {
     // 接收：我方还允许对端发多少（初始 = 本方 config.stream_window）
     recv_remaining: u32,
     recv_pending_ack: u32 = 0,
+
+    // 就绪链表只包含有待发帧的流。队列中的每帧以内部 u32 长度开头。
+    ready_node: std.DoublyLinkedList.Node = .{},
+    outgoing: std.ArrayList(u8) = .empty,
+    outgoing_off: usize = 0,
+    retired: bool = false, // 流已从流表移除，最后一帧发完再释放
 };
 
 const Blob = struct { off: u32, len: u32 };
@@ -156,6 +168,9 @@ pub const Tunnel = struct {
     // —— TX ——
     tx: std.ArrayList(u8) = .empty,
     tx_off: usize = 0,
+    ready_streams: std.DoublyLinkedList = .{},
+    stream_bytes_queued: usize = 0,
+    frame_left: usize = 0, // 队首帧已开始发送时，控制帧也要等它发完
     logical_scratch: []u8,
     enc_scratch: []u8,
 
@@ -198,6 +213,7 @@ pub const Tunnel = struct {
     const rx_frame_cap = frame.frameLen(frame.max_payload); // 65535 上限
 
     pub fn init(alloc: Allocator, cfg: Config, role: Role) Error!Tunnel {
+        if (cfg.mtu < min_mtu) return error.InvalidMtu;
         const logical = try alloc.alloc(u8, frame.frameLen(max_send_payload));
         errdefer alloc.free(logical);
         const enc_s = try alloc.alloc(u8, encoding.encodeBound(.esc, logical.len) + 8);
@@ -241,8 +257,12 @@ pub const Tunnel = struct {
     }
 
     pub fn deinit(self: *Tunnel) void {
+        while (self.ready_streams.popFirst()) |node| {
+            const s: *Stream = @fieldParentPtr("ready_node", node);
+            if (s.retired) self.destroyStream(s);
+        }
         var it = self.streams.valueIterator();
-        while (it.next()) |sp| self.alloc.destroy(sp.*);
+        while (it.next()) |sp| self.destroyStream(sp.*);
         self.streams.deinit();
         self.tx.deinit(self.alloc);
         self.events.deinit(self.alloc);
@@ -316,14 +336,32 @@ pub const Tunnel = struct {
             .length = 0,
         }, payload);
         const logical = self.logical_scratch[0..total];
+        const stream: ?*Stream = switch (htype) {
+            .data, .udp_data => try self.getStream(stream_id),
+            // 同流的结束通知不能越过已经接受、尚未上管道的数据。
+            .close, .reset => blk: {
+                const s = try self.getStream(stream_id);
+                break :blk if (s.outgoing.items.len != 0) s else null;
+            },
+            else => null,
+        };
+        const queue = if (stream) |s| &s.outgoing else &self.tx;
+        const start = queue.items.len;
+        errdefer queue.shrinkRetainingCapacity(start);
+        if (stream != null) try queue.appendNTimes(self.alloc, 0, 4);
         if (self.tx_enc == .raw) {
-            try self.tx.appendSlice(self.alloc, logical);
+            try queue.appendSlice(self.alloc, logical);
         } else {
-            try self.tx.append(self.alloc, self.sentinel);
-            try self.tx.append(self.alloc, self.sentinel);
+            try queue.appendNTimes(self.alloc, self.sentinel, 2);
             const n = encoding.encode(self.tx_enc, self.sentinel, self.enc_scratch, logical);
-            try self.tx.appendSlice(self.alloc, self.enc_scratch[0..n]);
-            if (flush) try self.tx.append(self.alloc, encoding.flush_byte);
+            try queue.appendSlice(self.alloc, self.enc_scratch[0..n]);
+            if (flush) try queue.append(self.alloc, encoding.flush_byte);
+        }
+        if (stream) |s| {
+            const len = queue.items.len - start - 4;
+            std.mem.writeInt(u32, queue.items[start..][0..4], @intCast(len), .little);
+            self.stream_bytes_queued += len;
+            if (start == 0) self.ready_streams.append(&s.ready_node);
         }
     }
 
@@ -341,20 +379,61 @@ pub const Tunnel = struct {
         try self.pushFrame(htype, 0, buf[0..n]);
     }
 
+    fn compact(queue: *std.ArrayList(u8), off: *usize) void {
+        const remaining = queue.items.len - off.*;
+        if (off.* >= remaining) {
+            std.mem.copyForwards(u8, queue.items[0..remaining], queue.items[off.*..]);
+            queue.shrinkRetainingCapacity(remaining);
+            off.* = 0;
+        }
+    }
+
     pub fn send(self: *Tunnel, into: []u8) usize {
-        const avail = self.tx.items.len - self.tx_off;
-        const n = @min(avail, into.len);
-        @memcpy(into[0..n], self.tx.items[self.tx_off .. self.tx_off + n]);
-        self.tx_off += n;
-        if (self.tx_off == self.tx.items.len) {
-            self.tx.clearRetainingCapacity();
-            self.tx_off = 0;
+        if (into.len == 0) return 0;
+        if (self.frame_left == 0 and self.tx_off < self.tx.items.len) {
+            const n = @min(into.len, self.tx.items.len - self.tx_off);
+            @memcpy(into[0..n], self.tx.items[self.tx_off..][0..n]);
+            self.tx_off += n;
+            compact(&self.tx, &self.tx_off);
+            return n;
+        }
+        const node = self.ready_streams.first orelse return 0;
+        const s: *Stream = @fieldParentPtr("ready_node", node);
+        if (self.frame_left == 0) {
+            self.frame_left = std.mem.readInt(u32, s.outgoing.items[s.outgoing_off..][0..4], .little);
+            s.outgoing_off += 4;
+        }
+        const n = @min(self.frame_left, into.len);
+        @memcpy(into[0..n], s.outgoing.items[s.outgoing_off..][0..n]);
+        s.outgoing_off += n;
+        self.stream_bytes_queued -= n;
+        self.frame_left -= n;
+        if (self.frame_left == 0) {
+            self.ready_streams.remove(node);
+            compact(&s.outgoing, &s.outgoing_off);
+            if (s.outgoing.items.len != 0) {
+                self.ready_streams.append(node);
+            } else if (s.retired) {
+                self.destroyStream(s);
+            }
         }
         return n;
     }
 
     pub fn pendingTx(self: *Tunnel) usize {
-        return self.tx.items.len - self.tx_off;
+        return self.tx.items.len - self.tx_off + self.stream_bytes_queued;
+    }
+
+    /// 当前发送方向一帧可承载的 TCP 数据。B64/B32 在线上不补 '='。
+    pub fn tcpPayloadLimit(self: *const Tunnel) usize {
+        const mtu: usize = self.cfg.mtu;
+        const logical = switch (self.tx_enc) {
+            .raw => mtu,
+            .esc => (mtu - 3) / 2,
+            .b64 => (mtu - 3) * 6 / 8,
+            .b32 => (mtu - 3) * 5 / 8,
+        };
+        return @min(max_send_payload, logical - frame.frameLen(0));
     }
 
     // ===================== 流操作 =====================
@@ -377,6 +456,7 @@ pub const Tunnel = struct {
             .recv_remaining = self.cfg.stream_window,
         };
         try self.streams.put(id, s);
+        errdefer _ = self.streams.remove(id);
         try self.pushFrame(.open, id, metadata);
         return id;
     }
@@ -401,7 +481,7 @@ pub const Tunnel = struct {
         if (s.state != .open and s.state != .half_remote) return error.BadStreamState;
         // tx 背压：out 缓冲过大就不再接受数据（控制帧仍可发）。
         if (self.pendingTx() >= self.cfg.session_window) return 0;
-        var n = @min(bytes.len, @as(usize, max_send_payload));
+        var n = @min(bytes.len, self.tcpPayloadLimit());
         n = @min(n, s.send_window);
         n = @min(n, self.session_send);
         if (n == 0) return 0;
@@ -461,8 +541,13 @@ pub const Tunnel = struct {
         const kv = self.streams.fetchRemove(id) orelse return;
         const s = kv.value;
         const unconsumed: u32 = if (s.kind == .tcp) self.cfg.stream_window -| s.recv_remaining else 0;
-        self.alloc.destroy(s);
+        if (s.outgoing.items.len == 0) self.destroyStream(s) else s.retired = true;
         try self.creditSession(unconsumed);
+    }
+
+    fn destroyStream(self: *Tunnel, s: *Stream) void {
+        s.outgoing.deinit(self.alloc);
+        self.alloc.destroy(s);
     }
 
     // ===================== UDP 关联（协议 §9）=====================
@@ -478,6 +563,7 @@ pub const Tunnel = struct {
         errdefer self.alloc.destroy(s);
         s.* = .{ .id = id, .kind = .udp, .state = .opening_local, .send_window = 0, .recv_remaining = 0 };
         try self.streams.put(id, s);
+        errdefer _ = self.streams.remove(id);
         try self.pushFrame(.udp_open, id, metadata);
         return id;
     }
@@ -853,6 +939,7 @@ pub const Tunnel = struct {
             .recv_remaining = self.cfg.stream_window,
         };
         try self.streams.put(sid, s);
+        errdefer _ = self.streams.remove(sid);
         const b = try self.pushBlob(metadata);
         try self.push(.{ .stream_open = .{ .id = sid, .meta = b } });
     }
@@ -915,6 +1002,7 @@ pub const Tunnel = struct {
         errdefer self.alloc.destroy(s);
         s.* = .{ .id = sid, .kind = .udp, .state = .open_pending, .send_window = 0, .recv_remaining = 0 };
         try self.streams.put(sid, s);
+        errdefer _ = self.streams.remove(sid);
         const b = try self.pushBlob(metadata);
         try self.push(.{ .datagram_open = .{ .id = sid, .meta = b } });
     }
